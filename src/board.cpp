@@ -7,6 +7,7 @@
 #include "board.hpp"
 
 #include "pose.hpp"
+#include "rider_fit.hpp"
 
 #include <psapi.h>  // 2026-12-09 lifecycle: K32EnumProcessModules (kernel32) for the image lookup
 
@@ -793,7 +794,8 @@ void target_from(const SvVec3& p, const M3& board_rot) {
     s.board_pos = p;
     std::memcpy(s.board_rot, board_rot.m, sizeof(s.board_rot));
     s.have_board = true;
-    s.target = {p.x + d.x, p.y + d.y, p.z + d.z};
+    const float factor=prop_size();
+    s.target = {p.x + factor*d.x, p.y + factor*d.y, p.z + factor*d.z};
     s.target_rot = euler_yxz(w);
     const float up[3] = {0, 1, 0}, nose[3] = {0, 0, 1};
     s.target_up = apply(wr, up);
@@ -840,7 +842,7 @@ void compute_fix() {
 // Deck point above the ground for a board lying flat (skateboard: the ini board_ground_clearance + deck centre y).
 float deck_height() {
     const State& s = S();
-    return s.cur == 0 ? s.cfg.ground_clearance + kDeckCentre[1] : cur_model().deck_above_low;
+    return s.cur == 0 ? prop_size()*(s.cfg.ground_clearance + kDeckCentre[1]) : cur_model().deck_above_low;
 }
 
 M3 rot_z(float a) {
@@ -1504,7 +1506,8 @@ void readback(const char* mode) {
     const vise::Vec3 rot = ent_rot(s.ent);
     const vise::Vec3 o = ent_offset(s.ent, {s.mup[0], s.mup[1], s.mup[2]});  // deck up in model axes (2026-12-09)
     const vise::Vec3 up{o.x - at.x, o.y - at.y, o.z - at.z};
-    const float up_err = std::acos(std::clamp(up.x * s.target_up.x + up.y * s.target_up.y + up.z * s.target_up.z,
+    const float norm=std::max(.0001f,dist(at,o));
+    const float up_err = std::acos(std::clamp((up.x * s.target_up.x + up.y * s.target_up.y + up.z * s.target_up.z)/norm,
                                               -1.0f, 1.0f)) * 180.0f / kPi;
     BLOGI("%s: at (%.3f, %.3f, %.3f) target (%.3f, %.3f, %.3f) off %.3f m | rot (%.3f, %.3f, %.3f) set (%.3f, %.3f, "
           "%.3f) rad | deck up (%.2f, %.2f, %.2f) want (%.2f, %.2f, %.2f) err %.1f deg | visible %d hidden %d | "
@@ -1646,6 +1649,28 @@ void apply_choice() {
 // ---- API ----------------------------------------------------------------------------------------------------------
 
 bool skateboard_selected() { return S().cfg.enabled && S().sel==0; }
+
+bool grip_frame(const SvOutput* out, GripFrame& g) {
+    const State& s = S();
+    if (!out || s.cur != 0 || !s.cfg.enabled || s.st != St::live || s.want != Mode::ride ||
+        (s.life_ok && s.possession != 0)) return false;
+    // Do not chase a flipping or carried board with the rider.
+    if (std::strcmp(out->state_utf8, "PhysicsGround") &&
+        std::strcmp(out->state_utf8, "SlideGround") &&
+        std::strcmp(out->state_utf8, "RevertGround")) return false;
+    const auto wr = mul(from_quat(out->board_rotation), kModelToBoard);
+    M3 fix{};
+    std::memcpy(fix.m, s.fix, sizeof(fix.m));
+    const auto w = mul(wr, fix);
+    const float* extra = s.cfg.m_off[0];
+    const float o[3] = {s.cfg.side+extra[0], s.cfg.up+extra[2], s.cfg.fwd+extra[1]};
+    const auto d = apply(wr, o);
+    const float factor=pose::board_scale();
+    const auto p=rider_fit::around(out->board_position,rider_fit::anchor(*out),factor/pose::physics_scale());
+    g.centre = {p.x+factor*d.x,p.y+factor*d.y,p.z+factor*d.z};
+    for (int i=0; i<3; ++i) g.axis[i] = {w.m[0][i],w.m[1][i],w.m[2][i]};
+    return finite(g.centre) && g.axis[1].z > 0.35f;
+}
 
 void init(const vise_host_api_v1* host, const std::wstring& ini) {
     State& s = S();
@@ -1858,7 +1883,7 @@ float palm_to_box(const vise::Vec3& palm, const vise::Vec3& origin, const float 
     float q = 0;
     for (int k = 0; k < 3; ++k) {
         const float m = dot(d, col(w, k));  // model coordinate k
-        const float c = std::clamp(m, kBoxLo[k], kBoxHi[k]);
+        const float c = std::clamp(m, prop_size()*kBoxLo[k], prop_size()*kBoxHi[k]);
         q += (m - c) * (m - c);
     }
     return std::sqrt(q);
@@ -1884,7 +1909,7 @@ const char* carry_name(State::Carry c) {
 void grip_model(float g[3]) {
     const State& s = S();
     if (s.cur == 0) {
-        for (int k = 0; k < 3; ++k) g[k] = kGripModel[k];
+        for (int k = 0; k < 3; ++k) g[k] = prop_size()*kGripModel[k];
         return;
     }
     const ModelDef& md = cur_model();
@@ -2052,7 +2077,7 @@ void carry_measure(const vise::NativeHandle& ped) {
     const float d_bc = finite(palm_bc) && s.cur == 0 ? palm_to_box(palm_bc, s.target, s.target_w) : NAN;
     const float d_dr = finite(palm_dr) && s.cur == 0 ? palm_to_box(palm_dr, s.target, s.target_w) : NAN;
     const vise::Vec3 centre = apply(m3(s.target_w), cur_model().deck);
-    const vise::Vec3 deck{s.target.x + centre.x, s.target.y + centre.y, s.target.z + centre.z};
+    const vise::Vec3 deck{s.target.x + prop_size()*centre.x, s.target.y + prop_size()*centre.y, s.target.z + prop_size()*centre.z};
     const bool pass = pos_err < 0.05f && up_err < 10.0f && nose_err < 10.0f;
     BLOGI("in hand (carry %u, runtime carry transform, %d ticks): entity vs the runtime's carried board: pos err %.3f m, "
           "deck up err %.1f deg, nose err %.1f deg -> %s; hand to board: palm (PH_R_Hand, GET_PED_BONE_COORDS) %.3f m "
@@ -2110,11 +2135,16 @@ const char* carry_tick(const SvOutput* out) {
             set_visible(s.ent, true);
             s.hidden = false;
         }
-        if (rt_ok) place();
+        const float original_z = s.target.z;
+        if (rt_ok) {
+            s.target.z += pose::contact_shift_z();
+            place();
+        }
         if (!s.carry_measured && s.carry_ticks >= 20 && rt_ok) {
             s.carry_measured = true;
             carry_measure(ped);
         }
+        s.target.z = original_z;
         return "in hand (runtime)";
     }
     // 2026-12-09 board picker: the hand attach gripped only the skateboard's front truck, other models were hidden;
@@ -2283,8 +2313,20 @@ void tick(const SvOutput* out, HMODULE rt_mod, const void* rt) {
                 // 1000 m off the player until LT / RT or Y fetches it): keep the entity and the stored board pose
                 // where they were (board_hidden_stay=1), so the fetch zips it back from there.
                 const bool stay = s.cfg.hidden_stay && !held && s.life_ok && s.possession == 3u && s.have_target;
-                const SvVec3 p = out->board_position;
-                if (!stay && std::isfinite(p.x + p.y + p.z)) target_from(p, from_quat(out->board_rotation));
+                const float factor = s.cur==0 && pose::enabled() && pose::publish() ? pose::board_scale() : 1.f;
+                if (std::fabs(factor-s.visual_size)>.0005f && size_prop(s.ent,factor)) {
+                    s.visual_size=factor;
+                    if (s.attached) hand_detach("rider size changed");
+                    BLOGI("rider fit: single board %.4fx",factor);
+                }
+                SvVec3 p=out->board_position;
+                if (!stay && std::isfinite(p.x+p.y+p.z)) {
+                    if (held || !s.life_ok || s.possession==0)
+                        p=rider_fit::around(p,rider_fit::anchor(*out),prop_size()/pose::physics_scale());
+                    else
+                        p.z+=(prop_size()-pose::physics_scale())*kDeckToGround;
+                    target_from(p,from_quat(out->board_rotation));
+                }
                 // 2026-12-09 board picker: long boards were hidden in hand; boardhand: all carried (board_carry_all=1)
                 const bool carry_ok = s.cfg.carry_all || cur_model().carry;
                 const char* act = !s.life_ok        ? "follows the runtime (no lifecycle state)"
