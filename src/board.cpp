@@ -345,6 +345,7 @@ struct State {
     // 2026-12-09 board picker: cur = the model of the live / spawning entity, sel = the user's choice (persisted);
     // fix = model -> ref (incl. the ini rot), mup / mnose = the ref up / nose in model axes; bad = failed this session.
     int cur = 0, sel = 0;
+    float visual_size = 1.f;
     float fix[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     float mup[3] = {0, 1, 0}, mnose[3] = {0, 0, 1};
     bool bad[kModelCount] = {};
@@ -770,6 +771,14 @@ bool finite(const vise::Vec3& v) { return std::isfinite(v.x) && std::isfinite(v.
 // 2026-12-09 board picker: ref -> world = board_rot * kModelToBoard (the default board's model frame), model -> world =
 // that * fix (model -> ref, identity for the skateboard). Offsets (ini board_offset_* + board_model_<id>_offset) are in
 // the ref frame; the entity origin = p + Wref * off - Wmodel * deck. For the skateboard this is the 2026-12-08 formula.
+float prop_size() { return S().cur==0 ? S().visual_size : 1.f; }
+bool size_prop(const vise::NativeHandle& h,float factor) {
+    vise::NativeCall c;
+    c.push_handle(h);
+    c.push_f32(factor);
+    return nat(0xCC3E4B57B7CE42ABULL,c,"_SET_OBJECT_SCALE");
+}
+
 void target_from(const SvVec3& p, const M3& board_rot) {
     State& s = S();
     const ModelDef& md = cur_model();
@@ -1265,6 +1274,7 @@ void configure() {
     s.next_readback = 0;
     s.next_reassert = GetTickCount64() + 1000;
     s.placed = 0;
+    s.visual_size = 1.f;
     s.hidden = false;
 }
 
@@ -1634,6 +1644,8 @@ void apply_choice() {
 }  // namespace
 
 // ---- API ----------------------------------------------------------------------------------------------------------
+
+bool skateboard_selected() { return S().cfg.enabled && S().sel==0; }
 
 void init(const vise_host_api_v1* host, const std::wstring& ini) {
     State& s = S();
